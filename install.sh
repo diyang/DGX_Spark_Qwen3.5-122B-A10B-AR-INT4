@@ -54,11 +54,15 @@ SPARK_VLLM_PIN="49d6d9fefd7cd05e63af8b28e4b514e9d30d249f"
 # different nightlies on the same day, producing an ABI mismatch between
 # vllm/_C.abi3.so and libtorch_cuda.so. The observed failure mode is a fatal
 # ImportError at startup: "undefined symbol: _ZN2at4cuda24getCurrentCUDABlasHandleEv".
-# Pinning both stages to the same date eliminates the drift.
-TORCH_NIGHTLY_DATE="20260408"
-TORCH_VERSION="2.12.0.dev${TORCH_NIGHTLY_DATE}+cu130"
-TORCHVISION_VERSION="0.27.0.dev${TORCH_NIGHTLY_DATE}+cu130"
-TORCHAUDIO_VERSION="2.11.0.dev${TORCH_NIGHTLY_DATE}+cu130"
+# Pinning both stages to one resolver-consistent set eliminates the drift.
+# The torchvision wheel dated 20260627 declares torch==2.14.0.dev20260626,
+# so torch intentionally lags the companion package dates by one day.
+TORCH_NIGHTLY_DATE="20260626"
+TORCHVISION_NIGHTLY_DATE="20260627"
+TORCHAUDIO_NIGHTLY_DATE="20260627"
+TORCH_VERSION="2.14.0.dev${TORCH_NIGHTLY_DATE}+cu130"
+TORCHVISION_VERSION="0.29.0.dev${TORCHVISION_NIGHTLY_DATE}+cu130"
+TORCHAUDIO_VERSION="2.11.0.dev${TORCHAUDIO_NIGHTLY_DATE}+cu130"
 
 # ── Flags ─────────────────────────────────────────────────────────────────────
 NO_CACHE=0
@@ -164,12 +168,9 @@ have_check() {
 present=0; command -v python3 >/dev/null 2>&1 && present=1
 have_check "python3" "$present" "sudo apt update && sudo apt install -y python3"
 
-# 2. python3-venv (only checkable if python3 exists)
-present=0
-if command -v python3 >/dev/null 2>&1 && python3 -c 'import venv, ensurepip' 2>/dev/null; then
-    present=1
-fi
-have_check "python3-venv + ensurepip" "$present" "sudo apt install -y python3-venv python3-pip"
+# 2. uv
+present=0; command -v uv >/dev/null 2>&1 && present=1
+have_check "uv" "$present" "curl -LsSf https://astral.sh/uv/install.sh | sh"
 
 # 3. git
 present=0; command -v git >/dev/null 2>&1 && present=1
@@ -252,16 +253,12 @@ step_end
 
 # ── venv + host-side deps ─────────────────────────────────────────────────────
 step_begin "Setting up Python venv and host-side dependencies" \
-           "python3 -m venv .venv && pip install torch numpy safetensors huggingface_hub"
+           "uv sync --locked"
 
 cd "${PROJECT_DIR}"
-if [ ! -d .venv ]; then
-    python3 -m venv .venv
-fi
+uv sync --locked
 # shellcheck disable=SC1091
 source .venv/bin/activate
-pip install -q -U pip
-pip install -q torch numpy safetensors huggingface_hub
 note "venv: $(python3 -c 'import sys;print(sys.prefix)')"
 note "hf:   $(hf --version 2>/dev/null || echo 'not present')"
 step_end
@@ -392,6 +389,14 @@ else
         abort "unpinned torch install line still present after sed — refusing to build, this would produce a broken image."
     fi
     note "pinned torch=${TORCH_VERSION} (and matching torchvision/torchaudio) in both stages"
+
+    # NVIDIA's PyPI wheel host can be slow for large CUDA dependency wheels
+    # (e.g. nvidia-nvjitlink). The uv default HTTP timeout is too aggressive
+    # for some Spark network paths, so extend it for all Dockerfile uv calls.
+    if ! grep -q 'UV_HTTP_TIMEOUT' "${SPARK_VLLM_DIR}/Dockerfile"; then
+        sed -i '/^ENV UV_LINK_MODE=copy/a ENV UV_HTTP_TIMEOUT=600' \
+            "${SPARK_VLLM_DIR}/Dockerfile"
+    fi
 
     # Suppress deprecation warning spam from CUTLASS×CUDA13: when nvcc compiles
     # vllm-flash-attn against CUTLASS, the host gcc emits hundreds of
