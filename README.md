@@ -106,26 +106,22 @@ Out of scope for `install.sh`: the TurboQuant variant (see "Optional: TurboQuant
 
 ### Host-side Python environment
 
-Steps 0-2 run on the host (not inside Docker) and need a small set of Python packages. Pick whichever install style you prefer — both produce the same result.
+Steps 0-2 run on the host (not inside Docker) and need a small set of Python packages. This repo is a uv-managed project, so the host environment is declared in `pyproject.toml` and pinned in `uv.lock`.
 
-**Option A — virtualenv (recommended, clean):**
+**Recommended — uv sync:**
 
 ```bash
-python3 -m venv .venv
+uv sync --locked
 source .venv/bin/activate
-pip install -U pip
-pip install torch numpy safetensors huggingface_hub
 ```
 
 Keep this venv active for the rest of Steps 0-2. Step 3 onward runs inside Docker and does not use the host venv.
 
-**Option B — system-wide (quick & dirty):**
+If `uv` is not installed:
 
 ```bash
-pip install --break-system-packages torch numpy safetensors huggingface_hub
+curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
-
-On recent Ubuntu (24.04+), a plain `pip install` is blocked by PEP 668, hence the `--break-system-packages` flag. This works fine for a one-shot model prep but pollutes your global Python — if you ever use this machine for anything else, prefer Option A.
 
 > Note: `torch` and `numpy` are only needed by the Step 1 hybrid-checkpoint script (safetensors falls back to numpy when saving non-contiguous tensors). Steps 0 and 2 use just `huggingface_hub` and the stdlib. If you're taking the MTP-only path and skipping Step 1, you can drop `torch` and `numpy` from the install list.
 
@@ -191,7 +187,7 @@ sed -i '/# TEMPORARY PATCH for broken compilation/,/&& rm pr38919.diff/d' Docker
 # `ImportError: undefined symbol: _ZN2at4cuda24getCurrentCUDABlasHandleEv`
 # at startup (PyTorch changed the signature of at::cuda::getCurrentCUDABlasHandle
 # between nightlies, so vllm/_C.abi3.so and libtorch_cuda.so disagree).
-sed -i 's|uv pip install torch torchvision torchaudio triton --index-url https://download.pytorch.org/whl/nightly/cu130|uv pip install torch==2.12.0.dev20260408+cu130 torchvision==0.27.0.dev20260408+cu130 torchaudio==2.11.0.dev20260408+cu130 triton --index-url https://download.pytorch.org/whl/nightly/cu130|g' Dockerfile
+sed -i 's|uv pip install torch torchvision torchaudio triton --index-url https://download.pytorch.org/whl/nightly/cu130|uv pip install torch==2.14.0.dev20260626+cu130 torchvision==0.29.0.dev20260627+cu130 torchaudio==2.11.0.dev20260627+cu130 triton --index-url https://download.pytorch.org/whl/nightly/cu130|g' Dockerfile
 
 # Cherry-pick vLLM PR #38325 (swapAB SM120 CUTLASS blockwise FP8 GEMM)
 # — adds ~+0.76% throughput on shared_expert decode. SKIP this if you want
@@ -218,11 +214,13 @@ This takes 30-60 minutes (compiles PyTorch + FlashInfer + Triton for SM121).
 >
 > **Why the two "TEMPORARY PATCH" `sed` commands:** the upstream Dockerfile at `49d6d9f` has two hardcoded `RUN curl ... .diff | git apply` blocks that pull vLLM PRs 35568 and 38919 live from GitHub. Both PRs target bugs in `main`, not in `v0.19.0`, and both were force-pushed after our original 2026-04-04 build, so their current diffs no longer apply to `v0.19.0` (they reference files moved under `csrc/libtorch_stable/` which didn't exist yet at that path in `v0.19.0`). We verified via MD5 comparison that `marlin_utils.py` inside our reference image is byte-identical to pristine `v0.19.0` — i.e. PR 35568 was never actually applied to our image in the first place. Removing the two blocks reproduces the original build.
 >
+> **Why `UV_HTTP_TIMEOUT=600`:** CUDA dependency wheels are large and some come from NVIDIA's PyPI host. If downloads like `nvidia-nvjitlink` time out, set `ENV UV_HTTP_TIMEOUT=600` next to the other `UV_*` Dockerfile env vars before rebuilding.
+>
 > **Why the torch pin `sed` command:** the upstream Dockerfile runs `uv pip install torch torchvision torchaudio triton ...` twice — once in the `vllm-builder` stage (where vLLM's C extension `_C.abi3.so` is compiled against whatever torch nightly happens to resolve) and again in the runner stage (where the final torch that ships in the image is installed). PyTorch nightlies can change function signatures between consecutive days — a real observed example is `at::cuda::getCurrentCUDABlasHandle` gaining a `bool` parameter, changing the mangled symbol from `...Ev` to `...Eb`. When the two stages land on different nightlies, the final image imports vLLM against a torch that no longer exports the symbol vLLM was linked against, and the server dies at startup with `ImportError: undefined symbol: _ZN2at4cuda24getCurrentCUDABlasHandleEv`. Pinning both invocations to the same nightly date eliminates the drift. `triton` is intentionally left unpinned — it's a JIT compiler with no C++ ABI coupling to `libtorch`, and the nightly index uses git-hash versions for it.
 >
-> **If the pinned wheels are gone:** PyTorch nightly wheels have a finite retention (roughly 2 weeks for torchvision/torchaudio, ~35 days for torch). If `2.12.0.dev20260408+cu130` is no longer on `https://download.pytorch.org/whl/nightly/cu130/`, change the date in the sed command to any newer available nightly — the critical requirement is that **all three packages use the same date** so both stages get a consistent torch ABI. Verify with `curl -s https://download.pytorch.org/whl/nightly/cu130/torch/ | grep <date>` before rebuilding.
+> **If the pinned wheels are gone:** PyTorch nightly wheels have a finite retention (roughly 2 weeks for torchvision/torchaudio, ~35 days for torch). If `2.14.0.dev20260626+cu130` is no longer on `https://download.pytorch.org/whl/nightly/cu130/`, change the pins to a newer resolver-consistent nightly set — the critical requirement is that **both Dockerfile stages use the exact same package set** so they get a consistent torch ABI. Verify with `uv pip install --dry-run torch==... torchvision==... torchaudio==... triton --index-url https://download.pytorch.org/whl/nightly/cu130` before rebuilding.
 
-> **Version pinning:** Tested and verified with **vLLM 0.19.1** (exact build: `0.19.1.dev0+g2a69949bd.d20260404`, commit `2a69949bd`, eugr/spark-vllm-docker commit `49d6d9f`) against **PyTorch `2.12.0.dev20260408+cu130`** (matching `torchvision 0.27.0.dev20260408+cu130` and `torchaudio 2.11.0.dev20260408+cu130`). Patches are version-specific — **do not use with other vLLM versions** without re-testing. vLLM releases frequently and internal APIs change between minor versions.
+> **Version pinning:** Tested and verified with **vLLM 0.19.1** (exact build: `0.19.1.dev0+g2a69949bd.d20260404`, commit `2a69949bd`, eugr/spark-vllm-docker commit `49d6d9f`) against **PyTorch `2.12.0.dev20260408+cu130`** (matching `torchvision 0.27.0.dev20260408+cu130` and `torchaudio 2.11.0.dev20260408+cu130`). Those wheels have aged out of the nightly index, so the current build pins the newest resolver-consistent set verified by `uv`: **PyTorch `2.14.0.dev20260626+cu130`**, **torchvision `0.29.0.dev20260627+cu130`**, and **torchaudio `2.11.0.dev20260627+cu130`**. Patches are version-specific — **do not use with other vLLM versions** without re-testing. vLLM releases frequently and internal APIs change between minor versions.
 
 ### Step 4: Build v2 image
 
@@ -363,9 +361,9 @@ These exact versions were used for all benchmarks. Mismatched versions may cause
 | Component | Version |
 |---|---|
 | **vLLM** | `0.19.1.dev0+g2a69949bd.d20260404` (commit `2a69949bd`) |
-| **PyTorch** | `2.12.0.dev20260408+cu130` |
-| **torchvision** | `0.27.0.dev20260408+cu130` |
-| **torchaudio** | `2.11.0.dev20260408+cu130` |
+| **PyTorch** | `2.14.0.dev20260626+cu130` |
+| **torchvision** | `0.29.0.dev20260627+cu130` |
+| **torchaudio** | `2.11.0.dev20260627+cu130` |
 | **CUDA Toolkit** | 13.2 (V13.2.51) |
 | **CUDA (torch)** | 13.0 |
 | **FlashInfer** | 0.6.7 |

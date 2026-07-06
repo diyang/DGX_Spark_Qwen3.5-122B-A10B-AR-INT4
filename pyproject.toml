@@ -1,0 +1,15 @@
+[project]
+name = "dgx-spark-qwen35-122b-a10b-ar-int4"
+version = "0.1.0"
+description = "Host-side tooling dependencies for the DGX Spark Qwen3.5-122B INT4/FP8 build pipeline."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "huggingface-hub==1.22.0",
+    "numpy==2.5.1",
+    "safetensors==0.8.0",
+    "torch==2.12.1",
+]
+
+[tool.uv]
+package = false
